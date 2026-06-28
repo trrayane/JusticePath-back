@@ -16,6 +16,7 @@ from .models import (
     LegalSource,
 )
 from .services.chat_service import AIServiceError, ChatService
+from .services.documents import index_assistant_document
 from .services.lawyer_recommender import recommend_lawyers
 from .services.text_extraction import extract_text_from_file
 
@@ -82,28 +83,6 @@ class ChatSessionViewSet(viewsets.ReadOnlyModelViewSet):
         return ChatSession.objects.filter(user=self.request.user)
 
 
-LEGAL_KEYWORDS = [
-    # français
-    "article", "loi", "code", "tribunal", "jugement", "ordonnance", "contrat",
-    "acte", "notaire", "avocat", "juridique", "droit", "justice", "procedure",
-    "requete", "plainte", "divorce", "heritage", "succession", "bail", "travail",
-    "salaire", "licenciement", "garde", "pension", "certificat", "attestation",
-    "declaration", "recours", "appel", "cassation", "wilaya", "daira", "commune",
-    # arabe
-    "المحكمة", "القانون", "العقد", "الطلاق", "الميراث", "الحكم", "الدعوى",
-    "المحامي", "القاضي", "الإجراء", "الحقوق", "التشريع", "الوثيقة",
-    # anglais courant
-    "law", "court", "legal", "contract", "judgment", "divorce", "rights",
-]
-
-
-def _is_legal_document(text: str) -> bool:
-    if not text or len(text.strip()) < 30:
-        return False
-    text_lower = text.lower()
-    hits = sum(1 for kw in LEGAL_KEYWORDS if kw in text_lower)
-    return hits >= 2
-
 
 class AssistantDocumentViewSet(viewsets.ModelViewSet):
     serializer_class = AssistantDocumentSerializer
@@ -121,18 +100,21 @@ class AssistantDocumentViewSet(viewsets.ModelViewSet):
         extracted = ""
         try:
             extracted = extract_text_from_file(file)
+        except ValueError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
         except Exception:
             pass
 
-        if not _is_legal_document(extracted):
-            return Response(
-                {"error": "Ce document ne semble pas être un document juridique. Veuillez envoyer un contrat, jugement, acte, ou tout autre document légal."},
-                status=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            )
-
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        serializer.save(user=request.user, extracted_text=extracted)
+        document = serializer.save(user=request.user, extracted_text=extracted)
+
+        # Index chunks for RAG (best-effort, non-blocking)
+        try:
+            index_assistant_document(document)
+        except Exception:
+            pass
+
         return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
@@ -378,6 +360,8 @@ class DocumentAnalysisAPIView(APIView):
             file = request.FILES["file"]
             try:
                 extracted = extract_text_from_file(file)
+            except ValueError as exc:
+                return Response({"error": str(exc)}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
             except Exception:
                 extracted = ""
         else:
